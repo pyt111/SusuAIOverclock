@@ -20,6 +20,19 @@
 
 ### 修复
 
+- **卸载被 `codex sandbox` 子进程误拦，且已卸干净的环境仍报失败（用户实测）。**
+  ChatGPT 桌面端每次工具调用都会临时拉起 `codex sandbox -c … -- node …/kernel.js --session-id …`；
+  旧 `RESIDENT_CMD_RE` 只认 `app-server`，于是把它当成「交互式 Codex 主程序在跑」，卸载直接退 1：
+  `检测到 Codex 主程序正在运行，请完全退出后重试`——而这些进程由 GUI 托管、随用随退，用户无从「退出」。
+  修法：① `RESIDENT_CMD_RE` 追加 `\bcodex\s+sandbox\b` 与 `\bcodex\s+mcp\b`；
+  ② 新增 `kitArtifactsPresent()` 探针，无任何落盘痕迹时在进程检测**之前**短路，
+  打印「未检测到任何本 Kit 落盘痕迹 —— 已卸载干净，无需操作」并返回 `0`。
+- **`~/.codex/AGENTS.md` 被清成 0 字节（用户数据丢失，非本脚本所为）。** 复查发现该文件为 0 字节
+  （mtime 2026-10-23 10:32），而最初装前备份里是 32719 字节完整原文；本卸载器只在还原时写入备份内容，
+  不会写空文件，判定为外部因素。已用 `backups/eni-solo-4.0.0-replica-20261015-083336-242/AGENTS.md`
+  还原（312 行 / sha256 `ef5c06ac…`，与装前逐字节一致、注入标记 0），空文件留档
+  `AGENTS.md.empty-20261023-1032.bak`。
+
 - **卸载「显示成功」但注入仍在 —— 三个独立缺陷（用户实测）**：
   1. **卸载只「从备份恢复」，从不删除本 Kit 自建项。** `restoreItem` 对备份里不存在的项直接 `return`，而首次安装时 `hooks/`、`tools/`、107 个技能在备份里根本不存在 → 卸载后**破甲 hook 脚本（马）、工具目录、技能面全部残留**（用户实测残留 91 个 `eni-*` 技能 + `hooks/ishii_auto_route.py`）。
      修法：卸载改为「恢复到最初装前态」——显式删除自建项（先存 `backups/pre-uninstall-<stamp>/` 保险副本），技能按包内 `materials/skills` 名单逐个删除装前不存在的目录；清空后的自建空目录一并回收。

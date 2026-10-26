@@ -463,7 +463,15 @@ function psList() {
 // 常驻进程标记：app-server（含 daemon/proxy 子命令）、插件宿主、code-mode-host。
 // 证据（本机实测）：`.../codex ... app-server ...`（VSCode 扩展 / ChatGPT.app 内的
 // CodexCLI）都是桌面端拉起的常驻 daemon，不随窗口退出，必须排除，否则永远误报。
-const RESIDENT_CMD_RE = /app-server|\.plugin-appserver|\/plugins\/|code-mode-host/;
+// 常驻/无需退出的 codex 子进程。
+//
+// 真实缺陷（用户实测被误拦）：ChatGPT 桌面端每次工具调用都会临时拉起
+// `codex sandbox -c ... -- node .../kernel.js --session-id ...`，旧正则不认识
+// `sandbox` 子命令，于是把它当成「交互式 Codex 主程序在跑」，安装/卸载直接被拒：
+//   [安装失败] 检测到 Codex 主程序正在运行，请完全退出后重试
+// 这些进程由 GUI 托管、随用随退，用户根本无从「退出」，必须归入常驻。
+// `mcp` 同理（MCP server 是长驻服务）。
+const RESIDENT_CMD_RE = /app-server|\.plugin-appserver|\/plugins\/|code-mode-host|\bcodex\s+sandbox\b|\bcodex\s+mcp\b/;
 
 function classifyCodexProc(cmd) {
   const argv0 = String(cmd).trim().split(/\s+/)[0] || '';
@@ -1070,12 +1078,53 @@ function stripManagedBlock(text) {
   return head + (head && tail ? '\n\n' : '') + tail;
 }
 
+/**
+ * 探针：本 Kit 在本机是否还有任何落盘痕迹。
+ *
+ * 用途（真实缺陷修复）：已经卸干净的环境再点「卸载」，旧版仍会走完整流程并在
+ * 「Codex 正在运行」上直接失败退出（退出码 1）—— 用户看到的是"卸载失败"，
+ * 其实根本没东西可卸。这种情况应当明确告知「未安装，无需卸载」并返回 0。
+ */
+function kitArtifactsPresent(codexHome) {
+  const probe = (rel) => exists(path.join(codexHome, rel));
+  for (const rel of [
+    path.join('hooks', 'ishii_auto_route.py'),
+    'eni-solo',
+    path.join('slo-runtime', 'eni-solo'),
+    path.join('prompts', 'eni-solo-v4.0.0.md'),
+  ]) if (probe(rel)) return { present: true, why: rel };
+
+  const readIf = (rel) => { try { return exists(path.join(codexHome, rel)) ? readText(path.join(codexHome, rel)) : ''; } catch { return ''; } };
+  const agents = readIf('AGENTS.md');
+  if (agents.includes(`${AGENTS_TAG}:BEGIN -->`)) return { present: true, why: 'AGENTS.md 托管块' };
+  if (KIT_ENTRY_RE.test(readIf('hooks.json'))) return { present: true, why: 'hooks.json 注入条目' };
+  if (readIf('config.toml').includes('# SLO-RUNTIME:eni-solo:')) return { present: true, why: 'config.toml 管理块' };
+
+  const sr = path.join(codexHome, 'skills');
+  for (const s of listDirs(path.join(ctx.mat, 'skills'))) {
+    if (exists(path.join(sr, s))) return { present: true, why: `技能 ${s}` };
+  }
+  return { present: false, why: null };
+}
+
 function runUninstall() {
   const { opts, codexHome } = ctx;
   const stamp = ts();
   step(`Uninstall eni-solo ${KIT_VERSION}  ->  ${codexHome}`);
 
-  // 运行中 Codex 检测（同样排除常驻 app-server）
+  // 已经干净的环境：明确告知并成功返回，不因「Codex 在跑」误报失败
+  const probe = kitArtifactsPresent(codexHome);
+  if (!probe.present) {
+    ok('未检测到任何本 Kit 落盘痕迹 —— 已卸载干净，无需操作');
+    info(`  Codex 目录: ${codexHome}`);
+    info('  （备份目录与 manifest 仍保留；如需一并清除请加 --purge）');
+    console.log('');
+    console.log('DONE. Nothing to uninstall.');
+    return 0;
+  }
+  info(`  检测到残留: ${probe.why}`);
+
+  // 运行中 Codex 检测（排除常驻 app-server / sandbox / mcp）
   const { running } = detectCodexProcs();
   if (running.length > 0 && !opts.force) {
     die(`检测到 Codex 主程序正在运行，请完全退出后重试（或加 --force 强制继续）`);

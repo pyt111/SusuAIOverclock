@@ -344,6 +344,36 @@ assert_ok "$([ -f "$CASE/backups/manual/keep.txt" ] && echo 1 || echo 0)" "purge
 assert_ok "$(ls -d "$CASE"/backups/pre-uninstall-* >/dev/null 2>&1 && echo 1 || echo 0)" "purge 保留本次 pre-uninstall 安全备份"
 
 # ─────────────────────────────────────────────────────────────
+echo "== 8. 进程分类（GUI 托管的 codex 子进程不得误拦安装/卸载）=="
+# 真实缺陷：ChatGPT 桌面端每次工具调用都会拉起 `codex sandbox ...`，旧正则不认识该子命令，
+# 于是被当成「交互式 Codex 主程序在跑」，卸载直接以退出码 1 失败。
+assert_eq "$(node -e '
+const fs=require("fs");
+const src=fs.readFileSync(process.argv[1],"utf8");
+const m=src.match(/const RESIDENT_CMD_RE = (\/[^\n]*\/);/);
+if(!m){process.stdout.write("NOREGEX");process.exit(0);}
+const re=eval(m[1]);
+const cases=[
+  ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex sandbox -c a=1 -- /x/node kernel.js"],
+  ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server --analytics-default-enabled"],
+  ["/Users/me/.npm/_npx/x/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex mcp"],
+  ["/usr/local/bin/codex exec --skip-git-repo-check hi"],
+  ["/usr/local/bin/codex"],
+];
+process.stdout.write(cases.map(([c])=>re.test(c)?"1":"0").join(""));
+' "$BIN")" "11100" "codex sandbox/app-server/mcp 归常驻(1)；exec/裸 codex 仍归交互式(0)"
+
+echo "== 9. 已干净环境再卸载：幂等成功（不得报失败）=="
+CLEAN="$CASES/caseClean"
+rm -rf "$CLEAN"; mkdir -p "$CLEAN/skills"
+printf '# 用户自己的说明\n\n内容保留。\n' > "$CLEAN/AGENTS.md"
+CLEAN_MD="$(sha "$CLEAN/AGENTS.md")"
+if uni "$CLEAN" > "$LOG" 2>&1; then pass "已干净环境 uninstall 退出码 0（不再误报「Codex 在跑」）"; else tail -20 "$LOG"; fail "已干净环境 uninstall 退出码非 0"; fi
+assert_ok "$(grep -q '无需操作\|Nothing to uninstall' "$LOG" && echo 1 || echo 0)" "已干净环境明确告知「无需卸载」"
+assert_eq "$(sha "$CLEAN/AGENTS.md")" "$CLEAN_MD" "已干净环境卸载未改动用户 AGENTS.md"
+assert_ok "$([ ! -d "$CLEAN/backups" ] || [ -z "$(ls -A "$CLEAN/backups" 2>/dev/null)" ] && echo 1 || echo 0)" "已干净环境不产生空备份目录"
+
+# ─────────────────────────────────────────────────────────────
 echo
 echo "=================================================================="
 echo " 自测结果：PASS=$PASS_N  FAIL=$FAIL_N"

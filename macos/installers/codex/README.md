@@ -108,6 +108,8 @@ node install-macos.mjs --pack . --uninstall                       # 卸载
 | 14 | **`SKILL.md` 的 UTF-8 BOM** | 不处理（`install-replica.ps1` 从不调用包自带的 `Fix-SkillFrontmatter.ps1`） | 技能部署前就地剥离（只删前 3 字节，原子替换，不跟随符号链接） | 包自带 3 个带 BOM 的 `SKILL.md`；codex 严格要求首字符是 `---`，否则报 `missing YAML frontmatter` 并**静默丢弃该技能** |
 | 15 | **卸载语义** | 只「按最近备份回滚」，且不删自建项 | **恢复到「最初装前态」**：删自建项 + 还原装前文件 + 回收空目录 | 旧语义有三个致命后果（见下「卸载彻底性」） |
 | 16 | **备份纯净性** | 重复安装会把已注入内容当原始态备份 | 备份前先剥离本 Kit 托管块，确保备份是**真装前态** | 否则卸载照脏备份回滚 = 把注入复制回来 |
+| 17 | **进程判定** | 只认 `app-server` 为常驻 | 追加 `sandbox` / `mcp` 子命令 | ChatGPT 桌面端每次工具调用都会拉起 `codex sandbox -c … -- node …/kernel.js`，旧正则不认识它，于是把 GUI 自管进程当成「交互式 Codex 在跑」，安装/卸载被直接拒绝且用户无从「退出」 |
+| 18 | **已干净环境的幂等性** | 无 | 探针判定无任何落盘痕迹 → 打印「无需操作」并返回 `0` | 旧版会把已卸干净的环境当成失败（退出码 1），用户误以为卸载坏了 |
 
 > 说明：第 1 条与第 14 条是**唯二**会改变落盘字节的差异（第 14 条是修 bug，改完的技能才能被 codex 加载）；
 > 其余为平台面替换或路径修正，合并算法、标记块清单、
@@ -261,6 +263,52 @@ skills/       113 个 → 6 个（107 个本 Kit 技能清零，用户原有的 
               dev-progress-log / frontend-skill / gsap-plugins 等完整保留）
 config.toml   ✅ 注入块 0 处；用户自己的 model / sandbox_mode / mcp_servers 编辑全部保留
 ```
+
+### 缺陷 4：`codex sandbox` 子进程被误判为「Codex 主程序在跑」
+
+用户复现：环境其实**已经卸干净了**，再点卸载却直接失败退 1：
+
+```
+[i] 常驻子进程（无需退出，已忽略）: codex PID 57456 @ ChatGPT.app/…/CodexCLI.app/Contents/MacOS/codex
+============================================================
+  [安装失败] codex 破甲包安装器中止
+  错误信息 : 检测到 Codex 主程序正在运行，请完全退出后重试（或加 --force 强制继续）：
+  - codex PID 57452 @ …/CodexCLI.app/Contents/MacOS/codex
+  - codex PID 57453 @ …/CodexCLI.app/Contents/MacOS/codex
+  退出码 1
+```
+
+同一台机器上 57456 被正确识别为常驻（`app-server`），而 57452/57453 被判为"主程序"。
+它们的命令行是：
+
+```
+codex sandbox -c shell_environment_policy.inherit="all" … -- node …/kernel.js --session-id …
+```
+
+这是 **ChatGPT 桌面端每次工具调用临时拉起的沙箱执行器**，随用随退，用户根本无从「退出」。
+旧正则 `RESIDENT_CMD_RE` 只认 `app-server|.plugin-appserver|/plugins/|code-mode-host`，
+不认识 `sandbox` 子命令 → 误拦。
+
+**修法**：
+- `RESIDENT_CMD_RE` 追加 `\bcodex\s+sandbox\b` 与 `\bcodex\s+mcp\b`（MCP server 同为长驻服务）。
+- 新增 `kitArtifactsPresent()` 探针：若无任何落盘痕迹，直接打印「未检测到任何本 Kit 落盘痕迹
+  —— 已卸载干净，无需操作」并返回 `0`，**在进程检测之前**短路掉，不再误报失败。
+
+### 缺陷 5：`AGENTS.md` 被清成 0 字节（数据丢失，非本脚本所为）
+
+复查时发现用户 `~/.codex/AGENTS.md` 是 **0 字节**（mtime 2026-10-23 10:32），
+而装前备份里是 32719 字节的完整原文。本卸载器不写空文件（只在还原时写入备份内容），
+判定为外部因素（手工清空或第三方写空）。已用最初装前备份还原：
+
+```
+AGENTS.md  0 B → 32719 B（312 行）
+sha256     e3b0c442… → ef5c06ac…（与装前备份逐字节一致）
+注入标记   0
+原空文件留档 AGENTS.md.empty-20261023-1032.bak
+```
+
+> 提醒：这是用户数据，不是注入面。若确实想清空，删掉重写即可；备份目录里的
+> `eni-solo-4.0.0-replica-20261015-083336-242/AGENTS.md` 始终是权威原文。
 
 ## 已知限制 / 未验证项
 
