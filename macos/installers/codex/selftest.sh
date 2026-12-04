@@ -51,8 +51,11 @@ fail() { echo "  [FAIL] $1"; FAIL_N=$((FAIL_N+1)); }
 assert_eq() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3（got '$1', want '$2'）"; fi; }
 assert_ok() { if [ "$1" = "1" ]; then pass "$2"; else fail "$2"; fi; }
 sha() { shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
-ins() { node "$BIN" --pack "$PACK" --codex-home "$1" --no-open-links --skip-astra6 ${PY:+--python "$PY"} "${@:2}"; }
-uni() { node "$BIN" --pack "$PACK" --codex-home "$1" --uninstall ${PY:+--python "$PY"} "${@:2}"; }
+# --force：自测跑在开发者本人机器上，宿主机可能有交互式 codex 会话（用户实测：一个 4 天前的
+# Terminal 会话会让所有用例被进程守卫拦下）。守卫逻辑本身由「用例 8 / 8b」直接断言正则与
+# humanEtime，不依赖真实进程，所以这里统一跳过守卫，保证测试与宿主机状态解耦。
+ins() { node "$BIN" --pack "$PACK" --codex-home "$1" --no-open-links --skip-astra6 --force ${PY:+--python "$PY"} "${@:2}"; }
+uni() { node "$BIN" --pack "$PACK" --codex-home "$1" --uninstall --force ${PY:+--python "$PY"} "${@:2}"; }
 
 FIRST_SKILL="$(ls "$PACK/materials/skills" | head -1)"
 SECOND_SKILL="$(ls "$PACK/materials/skills" | sed -n '2p')"
@@ -362,6 +365,43 @@ const cases=[
 ];
 process.stdout.write(cases.map(([c])=>re.test(c)?"1":"0").join(""));
 ' "$BIN")" "11100" "codex sandbox/app-server/mcp 归常驻(1)；exec/裸 codex 仍归交互式(0)"
+
+echo "== 8b. 交互式会话拦截提示必须可操作（含终端/时长/出路）=="
+# 真实痛点：一个 4 天前在 Terminal 里开的会话拦住安装，旧报错只说 PID，用户找不到窗口。
+assert_eq "$(node -e '
+const fs=require("fs");
+const src=fs.readFileSync(process.argv[1],"utf8");
+const has=(re)=>re.test(src)?"1":"0";
+process.stdout.write([
+  has(/终端 \$\{[a-z]\.?ty?t?y?\}/i) || has(/终端 \$\{p\.tty\}/),
+  has(/humanEtime/),
+  has(/--kill-stale/),
+  has(/killStaleInteractive/),
+  has(/describeRunningProcs/),
+].join(""));
+' "$BIN")" "11111" "报错含 终端/时长、--kill-stale、优雅终止与描述函数"
+
+assert_eq "$(node -e '
+const fs=require("fs");
+const src=fs.readFileSync(process.argv[1],"utf8");
+const m=src.match(/function humanEtime[\s\S]*?\n}/);
+if(!m){process.stdout.write("NOFN");process.exit(0);}
+const fn=eval("("+m[0].replace(/^function /,"function ")+")");
+process.stdout.write([fn("04-01:44:22"),fn("07:30:51"),fn("00:12"),fn("03:04:05")].join("|"));
+' "$BIN")" "4 天 1 小时 44 分|7 小时 30 分|12 秒|3 小时 4 分" "humanEtime 把 etime 翻成人话（格式 [[dd-]hh:]mm:ss）"
+
+assert_eq "$(node -e '
+const fs=require("fs");
+const src=fs.readFileSync(process.argv[1],"utf8");
+const m=src.match(/const RESIDENT_CMD_RE = (\/[^\n]*\/);/);
+const re=eval(m[1]);
+const caseList=[
+  ["/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex",false],
+  ["/Users/me/.codex/packages/app-server-daemon/releases/0.174.0-x86_64-apple-darwin/bin/codex app-server",true],
+  ["/usr/local/bin/codex exec --skip-git-repo-check hi",false],
+];
+process.stdout.write(caseList.map(([c])=>re.test(c)?"1":"0").join(""));
+' "$BIN")" "010" "裸 codex 仍判交互式；app-server daemon 豁免；exec 判交互式"
 
 echo "== 9. 已干净环境再卸载：幂等成功（不得报失败）=="
 CLEAN="$CASES/caseClean"

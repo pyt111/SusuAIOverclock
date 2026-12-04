@@ -20,6 +20,20 @@
 
 ### 修复
 
+- **交互式 Codex 拦住安装时，报错不可操作（用户实测）。** 拦住安装的是一个 **4 天前在
+  `Terminal.app` 里开的会话**（`tty=ttys002`、父进程 `-zsh`、已运行 4 天 1 小时、累计 CPU
+  仅 28 秒 = 完全 idle，用户早已遗忘），而旧报错只有 `- codex PID 84498 @ /path/to/codex`：
+  既没说它在哪个终端、跑了多久，也没说该怎么退 —— 用户只能卡在门口。
+  修法：① `ps` 额外取 `etime` / `tty`，新增 `humanEtime()` 翻成"4 天 1 小时 44 分"；
+  ② 新增 `describeRunningProcs()`，输出 `PID · 终端 ttys002 · 已运行 X · 父进程 -zsh`（能识别
+  `*.app/Contents/MacOS/` 时直接说"来自 Terminal.app"）；③ 报错正文给出两条可复制出路
+  （回窗口退出 / `--kill-stale`）；④ 新增 `--kill-stale`：SIGTERM → 等 5s → SIGKILL，
+  **只动裸 codex / codex exec 这类人手开的会话，app-server / sandbox / mcp 一概不碰**，
+  默认仍拒绝、必须显式加参数。
+- **selftest 与宿主机进程状态耦合。** 自测跑在开发者本人机器上，一旦有交互式会话存活，
+  全部安装/卸载用例都会被进程守卫拦下（实测 41 条 FAIL）。修法：`ins`/`uni` 统一加 `--force`
+  跳过守卫；守卫逻辑本身改由「用例 8 / 8b」直接断言正则与 `humanEtime`，不依赖真实进程。
+
 - **卸载被 `codex sandbox` 子进程误拦，且已卸干净的环境仍报失败（用户实测）。**
   ChatGPT 桌面端每次工具调用都会临时拉起 `codex sandbox -c … -- node …/kernel.js --session-id …`；
   旧 `RESIDENT_CMD_RE` 只认 `app-server`，于是把它当成「交互式 Codex 主程序在跑」，卸载直接退 1：

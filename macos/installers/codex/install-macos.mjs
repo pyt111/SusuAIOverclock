@@ -92,7 +92,7 @@ function parseArgs(raw) {
   const opts = {
     pack: null, codexHome: null, python: null,
     force: false, noOpenLinks: false, skipAstra6: true,
-    uninstall: false, purge: false, dryRun: false, help: false,
+    uninstall: false, purge: false, dryRun: false, killStale: false, help: false,
   };
   for (let i = 0; i < raw.length; i++) {
     let tok = raw[i];
@@ -116,6 +116,7 @@ function parseArgs(raw) {
       case '--uninstall': opts.uninstall = true; break;
       case '--purge': opts.purge = true; break;
       case '--dry-run': opts.dryRun = true; break;
+      case '--kill-stale': opts.killStale = true; break;
       case '--help': case '-h': opts.help = true; break;
       default:
         if (tok.startsWith('-')) die(`未知参数: ${tok}（--help 查看用法）`);
@@ -139,6 +140,9 @@ function printHelp() {
   --codex-home <目录>  Codex 配置根。默认 $CODEX_HOME，未设置时 ~/.codex
   --python <路径>      python3 解释器路径（默认在 PATH 上找 python3）
   --force              即使检测到交互式 codex 进程也继续（绝不 kill 任何进程）
+  --kill-stale         终止滞留的交互式 codex 会话（SIGTERM → 5s → SIGKILL）。
+                       只动裸 codex / codex exec 这类人手开的会话；
+                       app-server / sandbox / mcp 等 GUI 托管进程一概不碰
   --no-open-links      不自动打开官网 / 加群链接（仅打印）
   --skip-astra6        v1 默认跳过 Astra6 号池中间件（未移植；保留参数以对齐 Windows 侧）
   --uninstall          卸载（按备份与标记精准回滚）
@@ -449,15 +453,35 @@ function mergeMarkedBlock(text, payload, legacyBegin, foreignKeep, tag) {
 // ═══════════════════════════════════════════════════════════════════
 
 function psList() {
+  // 取 etime / tty 是为了把「拦下来了」变成「告诉你在哪、跑了多久、怎么退」。
+  // 用户实测：一个 4 天前在 Terminal 里开的会话一直挂着，而报错只说 PID，
+  // 用户根本找不到对应窗口，只能卡在门口。
   try {
-    const out = spawnSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout || '';
+    const out = spawnSync('ps', ['-axo', 'pid=,ppid=,etime=,tty=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout || '';
     const rows = [];
     for (const line of out.split('\n')) {
-      const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
-      if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[3] });
+      if (!line.trim()) continue;
+      const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+      if (m) { rows.push({ pid: Number(m[1]), ppid: Number(m[2]), etime: m[3], tty: m[4], cmd: m[5] }); continue; }
+      const legacy = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+      if (legacy) rows.push({ pid: Number(legacy[1]), ppid: Number(legacy[2]), etime: '', tty: '', cmd: legacy[3] });
     }
     return rows;
   } catch { return []; }
+}
+
+/** etime（[[dd-]hh:]mm:ss）→ 人话，便于判断是「刚开的」还是「挂了几天」。 */
+function humanEtime(etime) {
+  if (!etime) return '';
+  const m = String(etime).match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
+  if (!m) return etime;
+  const d = Number(m[1] || 0), h = Number(m[2] || 0), mi = Number(m[3]), s = Number(m[4]);
+  const parts = [];
+  if (d) parts.push(`${d} 天`);
+  if (h) parts.push(`${h} 小时`);
+  if (mi) parts.push(`${mi} 分`);
+  if (!parts.length) parts.push(`${s} 秒`);
+  return parts.join(' ');
 }
 
 // 常驻进程标记：app-server（含 daemon/proxy 子命令）、插件宿主、code-mode-host。
@@ -488,10 +512,65 @@ function detectCodexProcs() {
   for (const pr of psList()) {
     const r = classifyCodexProc(pr.cmd);
     if (!r.isCodex) continue;
-    const item = { pid: pr.pid, cmd: pr.cmd };
+    const item = { pid: pr.pid, ppid: pr.ppid, etime: pr.etime, tty: pr.tty, cmd: pr.cmd };
     if (r.resident) resident.push(item); else running.push(item);
   }
   return { running, resident };
+}
+
+/**
+ * 把「检测到 Codex 在跑」翻译成**可操作**的退出指引。
+ *
+ * 真实痛点（用户实测）：错误信息只有 PID + 路径，而真正拦住安装的是一个
+ * 4 天前在 Terminal.app 里开的交互式会话 —— 窗口早就被关掉或埋在其他窗口后面，
+ * 用户既找不到也无法确认该不该杀。所以这里补三件事：
+ *   ① 哪个终端窗口（tty）、跑了多久（etime）→ 帮他定位；
+ *   ② 父进程是什么 → 区分「人开的终端」与「GUI 托管」；
+ *   ③ 两条可复制的出路（回窗口退出 / `--kill-stale` 显式终止）。
+ */
+function describeRunningProcs(running) {
+  const lines = [];
+  for (const p of running) {
+    const bits = [`  - codex PID ${p.pid}`];
+    if (p.tty && p.tty !== '??') bits.push(`终端 ${p.tty}`);
+    else bits.push('无控制终端');
+    if (p.etime) bits.push(`已运行 ${humanEtime(p.etime)}`);
+    const parent = (() => { try { return psList().find((r) => r.pid === p.ppid); } catch { return null; } })();
+    if (parent) {
+      const app = (parent.cmd.match(/([^/]+)\.app\/Contents\/MacOS\//) || [])[1];
+      bits.push(app ? `来自 ${app}.app` : `父进程 ${path.basename(String(parent.cmd).split(/\s+/)[0])}`);
+    }
+    lines.push(bits.join('  ·  '));
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 优雅终止滞留的交互式 codex 会话（仅 --kill-stale 显式要求时调用）。
+ *
+ * 默认行为仍是「拒绝并让用户自己退出」—— 桌面端常驻进程一概不碰。
+ * 这里只处理被判定为**交互式**的那几个：先 SIGTERM 给 codex 机会落盘会话，
+ * 等不到退出再 SIGKILL。绝不碰 app-server / sandbox / mcp。
+ */
+function killStaleInteractive(running) {
+  if (!running.length) return { killed: [], failed: [] };
+  const killed = [];
+  const failed = [];
+  for (const p of running) {
+    try { process.kill(p.pid, 'SIGTERM'); killed.push(p); }
+    catch (e) { failed.push({ pid: p.pid, err: e.message }); }
+  }
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const alive = killed.filter((p) => { try { process.kill(p.pid, 0); return true; } catch { return false; } });
+    if (alive.length === 0) break;
+    spawnSync('sleep', ['0.2']);
+  }
+  for (const p of killed) {
+    try { process.kill(p.pid, 0); process.kill(p.pid, 'SIGKILL'); }
+    catch { /* 已退出 */ }
+  }
+  return { killed, failed };
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -617,11 +696,34 @@ function preflight() {
 
   const { running, resident } = detectCodexProcs();
   for (const r of resident) info(`  [i] 常驻子进程（无需退出，已忽略）: codex PID ${r.pid} @ ${r.cmd.split(' ')[0]}`);
-  if (running.length > 0 && !opts.force) {
-    const detail = running.map((r) => `  - codex PID ${r.pid} @ ${r.cmd.split(' ')[0]}`).join('\n');
-    die(`检测到 Codex 主程序正在运行，请完全退出后重试（或加 --force 强制继续）：\n${detail}`);
+
+  // --kill-stale：显式授权时由安装器优雅终止滞留的交互式会话（默认仍拒绝）
+  let stillRunning = running;
+  if (stillRunning.length > 0 && opts.killStale) {
+    warn(`按 --kill-stale 终止 ${stillRunning.length} 个滞留的交互式 codex 会话（SIGTERM → 5s → SIGKILL）`);
+    const res = killStaleInteractive(stillRunning);
+    for (const p of res.killed) ok(`已终止 codex PID ${p.pid}${p.tty && p.tty !== '??' ? `（终端 ${p.tty}）` : ''}`);
+    for (const f of res.failed) warn(`  终止 PID ${f.pid} 失败: ${f.err}`);
+    spawnSync('sleep', ['0.5']);
+    stillRunning = detectCodexProcs().running;
+    if (stillRunning.length > 0) warn(`仍有 ${stillRunning.length} 个交互式会话未退出（可能是别处的终端窗口）`);
   }
-  if (running.length > 0 && opts.force) warn(`检测到 ${running.length} 个交互式 codex 进程，已按 --force 继续（不会 kill 任何进程）`);
+
+  if (stillRunning.length > 0 && !opts.force) {
+    die([
+      `检测到交互式 Codex 会话正在运行 —— 它会在安装过程中覆写 hooks.json / 会话状态，必须先退出。`,
+      '',
+      describeRunningProcs(stillRunning),
+      '',
+      '两条出路（任选其一）：',
+      '  1) 回到对应终端窗口，在 codex 里按两次 Ctrl+C 退出，然后重跑本安装器；',
+      '  2) 让安装器替你终止这几个滞留会话（只动交互式，绝不碰 app-server/sandbox/mcp）：',
+      '       node install-macos.mjs --pack . --kill-stale',
+      '',
+      '（--force 可强制继续，但装完可能被那个活着的会话覆写回旧状态）',
+    ].join('\n'));
+  }
+  if (stillRunning.length > 0 && opts.force) warn(`检测到 ${stillRunning.length} 个交互式 codex 进程，已按 --force 继续（不会 kill 任何进程）`);
   ok('预检通过');
 }
 
@@ -1125,9 +1227,25 @@ function runUninstall() {
   info(`  检测到残留: ${probe.why}`);
 
   // 运行中 Codex 检测（排除常驻 app-server / sandbox / mcp）
-  const { running } = detectCodexProcs();
-  if (running.length > 0 && !opts.force) {
-    die(`检测到 Codex 主程序正在运行，请完全退出后重试（或加 --force 强制继续）`);
+  let stillRunning = detectCodexProcs().running;
+  if (stillRunning.length > 0 && opts.killStale) {
+    warn(`按 --kill-stale 终止 ${stillRunning.length} 个滞留的交互式 codex 会话`);
+    const res = killStaleInteractive(stillRunning);
+    for (const p of res.killed) ok(`已终止 codex PID ${p.pid}${p.tty && p.tty !== '??' ? `（终端 ${p.tty}）` : ''}`);
+    spawnSync('sleep', ['0.5']);
+    stillRunning = detectCodexProcs().running;
+  }
+  if (stillRunning.length > 0 && !opts.force) {
+    die([
+      '检测到交互式 Codex 会话正在运行 —— 卸载时它会把托管条目重新写回 hooks.json。',
+      '',
+      describeRunningProcs(stillRunning),
+      '',
+      '两条出路（任选其一）：',
+      '  1) 回到对应终端窗口，在 codex 里按两次 Ctrl+C 退出，然后重跑；',
+      '  2) 让安装器替你终止这几个滞留会话（只动交互式）：',
+      '       node install-macos.mjs --pack . --uninstall --kill-stale',
+    ].join('\n'));
   }
 
   const safety = path.join(codexHome, 'backups', `pre-uninstall-${stamp}`);
